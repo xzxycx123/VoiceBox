@@ -1,0 +1,60 @@
+plugins {
+    id 'com.android.application' version '8.7.3'
+}
+
+def voiceAssets = layout.buildDirectory.dir('generated/voiceAssets')
+def sourceVoices = rootProject.file('sound')
+def voiceFiles = fileTree(sourceVoices) { include '*/*.mp3' }
+tasks.register('syncVoiceAssets') {
+    inputs.files(voiceFiles).withPathSensitivity(PathSensitivity.RELATIVE)
+    outputs.dir(voiceAssets)
+    doLast {
+        def assets = voiceAssets.get().asFile
+        def entries = []
+        def packagedNames = []
+        def audio = new File(assets, 'sound')
+        audio.mkdirs()
+        // Keep APK asset paths ASCII for Windows AAPT2. The catalog preserves display names.
+        voiceFiles.files.sort { sourceVoices.toPath().relativize(it.toPath()).toString() }.each { source ->
+            def category = source.parentFile.name
+            def title = source.name.substring(0, source.name.length() - 4)
+            def identity = "${category}/${source.name}"
+            def digest = java.security.MessageDigest.getInstance('SHA-256')
+            def name = digest.digest(identity.getBytes('UTF-8')).encodeHex().toString() + '.mp3'
+            java.nio.file.Files.copy(source.toPath(), new File(audio, name).toPath(),
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+            packagedNames.add(name)
+            entries.add([category, title, 'sound/' + name].join('\t'))
+        }
+        audio.listFiles().findAll { it.name.endsWith('.mp3') && !packagedNames.contains(it.name) }.each { it.delete() }
+        new File(assets, 'voices.tsv').setText(entries.join('\n'), 'UTF-8')
+    }
+}
+
+android {
+    namespace 'app.voicebox'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId 'app.voicebox'
+        minSdk 26
+        targetSdk 35
+        versionCode 3
+        versionName '1.2'
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    androidResources {
+        noCompress += 'mp3'
+    }
+
+    sourceSets.main.assets.srcDir(voiceAssets)
+}
+
+tasks.named('preBuild').configure {
+    dependsOn 'syncVoiceAssets'
+}
