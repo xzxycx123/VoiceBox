@@ -17,9 +17,11 @@ import android.graphics.PointF;
 import android.graphics.Rect;
 import android.graphics.Insets;
 import android.graphics.drawable.ColorDrawable;
+import android.media.AudioManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.PowerManager;
 import android.provider.Settings;
 import android.text.InputFilter;
 import android.text.InputType;
@@ -76,13 +78,14 @@ public final class MainActivity extends Activity {
     private int returnToPicker;
     private String returnToCategory;
     private boolean resumed;
+    private boolean editorVisible;
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
         settings = new VoiceSettings(this);
         library = new VoiceLibrary(this);
         player = new ClipPlayer(this);
-        setVolumeControlStream(android.media.AudioManager.STREAM_MUSIC);
+        setVolumeControlStream(AudioManager.STREAM_MUSIC);
         if (state != null) {
             collapsed = state.getBoolean("collapsed");
             pendingImportButton = state.getInt("pendingImportButton");
@@ -94,12 +97,16 @@ public final class MainActivity extends Activity {
 
     @Override protected void onStart() {
         super.onStart();
+        editorVisible = true;
         OverlayService.setEditorOpen(true);
     }
 
     @Override protected void onResume() {
         super.onResume();
         resumed = true;
+        if (settings.overlayEnabled() && !OverlayService.running() && Settings.canDrawOverlays(this)) {
+            launchOverlayService();
+        }
         refreshSession();
         library.reloadImported(this);
         reloadButtons();
@@ -113,6 +120,7 @@ public final class MainActivity extends Activity {
     }
 
     @Override protected void onStop() {
+        editorVisible = false;
         player.stop();
         playingId = 0;
         updatePreviews();
@@ -227,7 +235,7 @@ public final class MainActivity extends Activity {
         ButtonPreview(VoiceSettings.Button button) {
             this.button = button;
             view = Ui.floatButton(MainActivity.this);
-            view.setOnClickListener(v -> play(button.id, library.selected(button.selected())));
+            view.setOnClickListener(v -> editButton(button));
             Ui.draggable(view, new Ui.DragTarget() {
                 private int startX;
                 private int startY;
@@ -256,9 +264,9 @@ public final class MainActivity extends Activity {
     }
 
     private void buildDockPreview() {
-        dock = DockEdge.createHandle(this);
+        dock = DockEdge.createHandle(this, null);
         dock.setElevation(Ui.dp(this, 12));
-        dock.setOnClickListener(v -> Toast.makeText(this, "沿屏幕边缘拖动可调整入口位置", Toast.LENGTH_SHORT).show());
+        dock.setOnClickListener(v -> setCollapsed(false));
         Ui.draggable(dock, new Ui.DragTarget() {
             private DockEdge edge;
             private Rect start;
@@ -317,8 +325,20 @@ public final class MainActivity extends Activity {
     }
 
     private void populatePanel() {
+        populatePanel(true);
+    }
+
+    private void editButton(VoiceSettings.Button button) {
+        settings.select(button);
+        active = button;
+        setCollapsed(false);
+        populatePanel(false);
+        updatePreviews();
+    }
+
+    private void populatePanel(boolean keepScroll) {
         if (active == null) return;
-        int scroll = panel.getScrollY();
+        int scroll = keepScroll ? panel.getScrollY() : 0;
         panel.removeAllViews();
         LinearLayout content = Ui.column(this);
         Ui.padding(content, 14, 10, 14, 14);
@@ -334,12 +354,8 @@ public final class MainActivity extends Activity {
             chooseClip(button);
         });
         content.addView(heading, -1, -2);
-        content.addView(Ui.buttonTabs(this, buttons, library, active.id, button -> {
-            settings.select(button);
-            active = button;
-            populatePanel();
-            updatePreviews();
-        }), -1, Ui.dp(this, 42));
+        content.addView(Ui.buttonTabs(this, buttons, library, active.id, this::editButton),
+                -1, Ui.dp(this, 42));
         options(content, "方向", "横屏", "竖屏", settings.portraitEditor(), value -> {
             settings.values.edit().putBoolean("portrait", value).apply();
             applyOrientation();
@@ -349,11 +365,25 @@ public final class MainActivity extends Activity {
         Ui.line(content);
         VoiceSettings.Button button = active;
         VoiceLibrary.Clip clip = library.selected(button.selected());
-        actionRow(content, "绑定语音", clip == null ? "无预设语音" : clip.title(), () -> chooseClip(button));
+        LinearLayout binding = settingRow(content, "绑定语音");
+        actionButton(binding, clip == null ? "无语音" : clip.title(), () -> chooseClip(button));
+        TextView audition = Ui.button(this, "试听", false);
+        audition.setContentDescription("试听 " + button.label(library));
+        audition.setEnabled(clip != null);
+        audition.setOnClickListener(v -> play(button, clip));
+        LinearLayout.LayoutParams auditionParams = new LinearLayout.LayoutParams(-2, Ui.dp(this, 42));
+        auditionParams.leftMargin = Ui.dp(this, 6);
+        binding.addView(audition, auditionParams);
+        slider(content, "语音音量", button.volume(), 0, 100, "%", volume -> {
+            button.saveVolume(volume);
+            if (playingId == button.id) player.setVolume(volume);
+        });
+        systemVolumeRow(content);
         actionRow(content, "编辑文字", button.label(library), () -> editLabel(button));
         slider(content, "大小", button.size(), VoiceSettings.MIN_BUTTON_SIZE,
                 VoiceSettings.MAX_BUTTON_SIZE, " dp", button::saveSize);
-        slider(content, "透明度", 100 - button.opacity(), 0, 75, "%", amount -> button.saveOpacity(100 - amount));
+        slider(content, "透明度", 100 - button.opacity(), 0, VoiceSettings.MAX_BUTTON_TRANSPARENCY,
+                "%", amount -> button.saveOpacity(100 - amount));
         TextView color = actionRow(content, "按钮颜色", ButtonColorDialog.hex(button.color()), () ->
                 ButtonColorDialog.show(this, button.color(), chosen -> {
                     button.saveColor(chosen);
@@ -396,11 +426,14 @@ public final class MainActivity extends Activity {
         Switch speaker = toggle(content, speakerLabel, settings.speaker(), checked ->
                 settings.values.edit().putBoolean("speaker", checked).apply());
         speaker.setEnabled(Build.VERSION.SDK_INT >= 28);
-        TextView hint = Ui.text(this, "拖动预览按钮可定位，点按可试听。窄入口可沿所选边缘拖动。",
+        actionRow(content, "后台保活", batteryExempt() ? "已关闭电池优化" : "打开系统设置",
+                this::showBackgroundSettings);
+        TextView hint = Ui.text(this, "点按预览按钮可编辑，拖动可定位。窄入口可沿所选边缘拖动。",
                 12, Ui.MUTED, false);
         Ui.padding(hint, 0, 6, 0, 0);
         content.addView(hint, -1, -2);
         if (scroll > 0) panel.post(() -> panel.scrollTo(0, scroll));
+        else panel.scrollTo(0, 0);
     }
 
     private void buildDockOptions(LinearLayout content) {
@@ -450,8 +483,8 @@ public final class MainActivity extends Activity {
         last.setOnClickListener(v -> { update.change(true); action.change(true); });
     }
 
-    private void slider(LinearLayout parent, String name, int initial, int min, int max,
-                        String suffix, IntConsumer save) {
+    private SeekBar slider(LinearLayout parent, String name, int initial, int min, int max,
+                           String suffix, IntConsumer save) {
         LinearLayout row = settingRow(parent, name);
         SeekBar bar = new SeekBar(this);
         bar.setMax(max - min);
@@ -473,10 +506,24 @@ public final class MainActivity extends Activity {
                 }
             }
         });
+        return bar;
+    }
+
+    private void systemVolumeRow(LinearLayout content) {
+        AudioManager audio = getSystemService(AudioManager.class);
+        int stream = AudioManager.STREAM_MUSIC;
+        int minimum = Build.VERSION.SDK_INT >= 28 ? audio.getStreamMinVolume(stream) : 0;
+        int maximum = audio.getStreamMaxVolume(stream);
+        SeekBar bar = slider(content, "本机音量", audio.getStreamVolume(stream), minimum, maximum,
+                " / " + maximum, volume -> audio.setStreamVolume(stream, volume, 0));
+        bar.setEnabled(maximum > minimum && !audio.isVolumeFixed());
     }
 
     private TextView actionRow(LinearLayout parent, String label, String value, Runnable action) {
-        LinearLayout row = settingRow(parent, label);
+        return actionButton(settingRow(parent, label), value, action);
+    }
+
+    private TextView actionButton(LinearLayout row, String value, Runnable action) {
         TextView button = Ui.button(this, value, false);
         Ui.ellipsize(button);
         button.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
@@ -580,7 +627,7 @@ public final class MainActivity extends Activity {
                 updatePreviews();
                 dialog.dismiss();
             }
-            @Override public void play(VoiceLibrary.Clip clip) { MainActivity.this.play(0, clip); }
+            @Override public void play(VoiceLibrary.Clip clip) { MainActivity.this.play(button, clip); }
         });
         body.addView(picker, new LinearLayout.LayoutParams(-1, 0, 1));
         if (category != null) picker.showCategory(category);
@@ -638,6 +685,7 @@ public final class MainActivity extends Activity {
         int id = pendingImportButton;
         pendingImportButton = 0;
         if (id == 0) return;
+        if (!editorVisible) OverlayService.setEditorOpen(false);
         if (result != RESULT_OK || data == null) {
             returnToPicker = id;
             root.post(this::resumePicker);
@@ -693,10 +741,10 @@ public final class MainActivity extends Activity {
         chooseClip(target, category);
     }
 
-    private void play(int id, VoiceLibrary.Clip clip) {
-        playingId = id;
+    private void play(VoiceSettings.Button button, VoiceLibrary.Clip clip) {
+        playingId = button.id;
         updatePreviews();
-        player.play(clip, settings.speaker(), () -> {
+        player.play(clip, settings.speaker(), button.volume(), () -> {
             playingId = 0;
             updatePreviews();
         });
@@ -760,7 +808,7 @@ public final class MainActivity extends Activity {
         }
         DockEdge edge = settings.edge(landscape);
         edge.style(dock, false, false);
-        dock.setContentDescription("侧边入口预览，可沿屏幕边缘拖动");
+        dock.setContentDescription("点按展开设置，沿屏幕边缘拖动可调整入口位置");
         Rect frame = edge.frame(this, dockBounds(),
                 dockDraft == null ? settings.dockPosition(landscape) : dockDraft, cutoutAreas);
         attach(dock, frame.left, frame.top, frame.width(), frame.height());
@@ -771,7 +819,7 @@ public final class MainActivity extends Activity {
             Ui.updateFloatButton(preview.view, preview.button, library, preview.button.id == playingId, false);
             preview.view.setElevation(Ui.dp(this, preview.button.id == active.id ? 7 : 5));
             preview.view.setVisibility(preview.button.visibleIn(landscape()) ? View.VISIBLE : View.GONE);
-            preview.view.setContentDescription(preview.button.label(library) + "，拖动定位或点按试听");
+            preview.view.setContentDescription(preview.button.label(library) + "，点按编辑或拖动定位");
         }
         placePreviews();
     }
@@ -783,14 +831,15 @@ public final class MainActivity extends Activity {
     }
 
     private void refreshSession() {
-        boolean active = OverlayService.running() && Settings.canDrawOverlays(this);
+        boolean active = settings.overlayEnabled() && Settings.canDrawOverlays(this);
         sessionButton.setText(active ? "关闭悬浮窗" : "开启悬浮窗");
     }
 
     private void toggleSession() {
-        if (OverlayService.running()) {
+        if (settings.overlayEnabled() && Settings.canDrawOverlays(this)) {
+            settings.saveOverlayEnabled(false);
             stopService(new Intent(this, OverlayService.class));
-            sessionButton.setText("开启悬浮窗");
+            refreshSession();
         } else if (!Settings.canDrawOverlays(this)) {
             startActivityForResult(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
                     Uri.parse("package:" + getPackageName())), OVERLAY_PERMISSION);
@@ -800,18 +849,52 @@ public final class MainActivity extends Activity {
     }
 
     private void startSession() {
+        settings.saveOverlayEnabled(true);
+        if (!launchOverlayService()) return;
+        refreshSession();
+        Toast.makeText(this, "已开启，返回桌面或进入游戏即可使用", Toast.LENGTH_SHORT).show();
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED && !settings.values.getBoolean("notificationAsked", false)) {
+            settings.values.edit().putBoolean("notificationAsked", true).apply();
+            requestPermissions(new String[] {Manifest.permission.POST_NOTIFICATIONS}, NOTIFICATION_PERMISSION);
+        }
+    }
+
+    private boolean launchOverlayService() {
         try {
             startForegroundService(new Intent(this, OverlayService.class));
-            sessionButton.setText("关闭悬浮窗");
-            Toast.makeText(this, "已开启，返回桌面或进入游戏即可使用", Toast.LENGTH_SHORT).show();
-            if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
-                    != PackageManager.PERMISSION_GRANTED && !settings.values.getBoolean("notificationAsked", false)) {
-                settings.values.edit().putBoolean("notificationAsked", true).apply();
-                requestPermissions(new String[] {Manifest.permission.POST_NOTIFICATIONS}, NOTIFICATION_PERMISSION);
-            }
+            return true;
         } catch (RuntimeException error) {
+            settings.saveOverlayEnabled(false);
+            refreshSession();
             Toast.makeText(this, "无法开启悬浮窗", Toast.LENGTH_SHORT).show();
+            return false;
         }
+    }
+
+    private boolean batteryExempt() {
+        return getSystemService(PowerManager.class).isIgnoringBatteryOptimizations(getPackageName());
+    }
+
+    private void showBackgroundSettings() {
+        String intro = batteryExempt() ? "语音盒已关闭电池优化。"
+                : "在电池优化列表中找到语音盒，选择不优化。";
+        new AlertDialog.Builder(this).setTitle("后台保活")
+                .setMessage(intro + "如果手机提供后台耗电或自启动管理，也可在应用详情中调整。")
+                .setNegativeButton("关闭", null)
+                .setNeutralButton("应用详情", (dialog, which) -> openAppDetails())
+                .setPositiveButton("电池优化", (dialog, which) -> {
+                    try {
+                        startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+                    } catch (android.content.ActivityNotFoundException | SecurityException error) {
+                        openAppDetails();
+                    }
+                }).show();
+    }
+
+    private void openAppDetails() {
+        startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.parse("package:" + getPackageName())));
     }
 
     @Override protected void onActivityResult(int request, int result, Intent data) {

@@ -24,6 +24,7 @@ import android.util.Log;
 import android.view.Display;
 import android.view.DisplayCutout;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.WindowInsets;
 import android.view.WindowManager;
@@ -41,6 +42,8 @@ public final class OverlayService extends Service implements DisplayManager.Disp
     private static final String CHANNEL = "voicebox_overlay";
     private static final String STOP = "app.voicebox.STOP_OVERLAY";
     private static final int NOTIFICATION = 33;
+    private static final long MENU_IDLE_MS = 3_000;
+    private static final float MENU_IDLE_OPACITY = .25f;
     private static OverlayService current;
     private static boolean editorOpen;
 
@@ -51,10 +54,14 @@ public final class OverlayService extends Service implements DisplayManager.Disp
     private WindowManager windows;
     private Context overlayContext;
     private final List<QuickButton> quickButtons = new ArrayList<>();
+    private final Handler uiHandler = new Handler(Looper.getMainLooper());
+    private final Runnable fadeMenu = () -> fadeIdleMenu();
     private TextView handle;
     private View picker;
     private WindowManager.LayoutParams handleParams;
     private WindowManager.LayoutParams pickerParams;
+    private long handleDownTime = -1;
+    private long outsideDownTime = -1;
     private Float dockDraft;
     private boolean editing;
     private boolean playing;
@@ -90,24 +97,25 @@ public final class OverlayService extends Service implements DisplayManager.Disp
             overlayContext = this;
         }
         windows = overlayContext.getSystemService(WindowManager.class);
-        displays.registerDisplayListener(this, new Handler(Looper.getMainLooper()));
+        displays.registerDisplayListener(this, uiHandler);
         NotificationManager manager = getSystemService(NotificationManager.class);
         manager.createNotificationChannel(new NotificationChannel(CHANNEL, "悬浮窗", NotificationManager.IMPORTANCE_LOW));
     }
 
     @Override public int onStartCommand(Intent intent, int flags, int id) {
         if (intent != null && STOP.equals(intent.getAction())) {
+            settings.saveOverlayEnabled(false);
             stopSelf();
             return START_NOT_STICKY;
         }
         updateForeground();
-        started = true;
-        if (!Settings.canDrawOverlays(this)) {
+        if (!settings.overlayEnabled() || !Settings.canDrawOverlays(this)) {
             stopSelf();
-        } else if (!editorOpen) {
-            showWindows();
+            return START_NOT_STICKY;
         }
-        return START_NOT_STICKY;
+        started = true;
+        if (!editorOpen) showWindows();
+        return START_STICKY;
     }
 
     @Override public IBinder onBind(Intent intent) { return null; }
@@ -154,15 +162,23 @@ public final class OverlayService extends Service implements DisplayManager.Disp
         }
         library.reloadImported(this);
         for (VoiceSettings.Button button : settings.buttons()) quickButtons.add(new QuickButton(button));
-        handle = DockEdge.createHandle(overlayContext);
+        handle = DockEdge.createHandle(overlayContext, event -> {
+            if (event.getActionMasked() == MotionEvent.ACTION_DOWN) handleDownTime = event.getDownTime();
+            else if (event.getActionMasked() == MotionEvent.ACTION_CANCEL) handleDownTime = -1;
+            resetMenuFade();
+        });
         handleParams = params(1, 1);
         if (Build.VERSION.SDK_INT >= 30) {
             handleParams.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
         }
         handle.setOnClickListener(v -> {
+            boolean alreadyClosed = handleTouchClosedPicker();
+            handleDownTime = -1;
+            if (alreadyClosed) return;
             if (editing) {
                 editing = false;
                 refreshWindows();
+                resetMenuFade();
             } else if (picker == null) {
                 openPicker();
             } else {
@@ -174,7 +190,7 @@ public final class OverlayService extends Service implements DisplayManager.Disp
             private boolean inLandscape;
             private DockEdge edge;
             private Rect start;
-            @Override public boolean enabled() { return picker == null; }
+            @Override public boolean enabled() { return picker == null && !handleTouchClosedPicker(); }
             @Override public void begin() {
                 swipeIn = false;
                 inLandscape = landscape();
@@ -197,9 +213,10 @@ public final class OverlayService extends Service implements DisplayManager.Disp
                     }
                     dockDraft = null;
                     positionWindows();
-                } else if (!cancelled && swipeIn && inLandscape == landscape()) {
+                } else if (!cancelled && swipeIn && inLandscape == landscape() && !handleTouchClosedPicker()) {
                     openPicker();
                 }
+                handleDownTime = -1;
             }
         });
         if (Build.VERSION.SDK_INT >= 29) handle.addOnLayoutChangeListener((view, left, top, right, bottom,
@@ -211,6 +228,7 @@ public final class OverlayService extends Service implements DisplayManager.Disp
         try {
             for (QuickButton button : quickButtons) windows.addView(button.view, button.layout);
             windows.addView(handle, handleParams);
+            resetMenuFade();
         } catch (RuntimeException error) {
             failOverlay(error);
         }
@@ -232,7 +250,7 @@ public final class OverlayService extends Service implements DisplayManager.Disp
                     stopPlayback();
                 } else {
                     settings.select(button);
-                    playClip(button.id, library.selected(button.selected()));
+                    playClip(button.id, library.selected(button.selected()), button.volume());
                 }
             });
             Ui.draggable(view, new Ui.DragTarget() {
@@ -263,9 +281,19 @@ public final class OverlayService extends Service implements DisplayManager.Disp
 
     private void openPicker() {
         if (picker != null || editing) return;
-        LinearLayout panel = Ui.column(overlayContext);
+        LinearLayout panel = new LinearLayout(overlayContext) {
+            @Override public boolean dispatchTouchEvent(MotionEvent event) {
+                if (event.getActionMasked() == MotionEvent.ACTION_OUTSIDE && picker == this) {
+                    outsideDownTime = event.getDownTime();
+                    closePicker();
+                    return true;
+                }
+                return super.dispatchTouchEvent(event);
+            }
+        };
+        panel.setOrientation(LinearLayout.VERTICAL);
         Ui.padding(panel, 10, 6, 10, 9);
-        panel.setBackground(Ui.background(overlayContext, 0xf0edf6f2, 16, Ui.LINE));
+        panel.setBackground(Ui.background(overlayContext, 0xffedf6f2, 16, Ui.LINE));
         LinearLayout heading = Ui.row(overlayContext);
         TextView title = Ui.text(overlayContext, "绑定语音", 15, Ui.INK, true);
         heading.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
@@ -287,15 +315,19 @@ public final class OverlayService extends Service implements DisplayManager.Disp
             if (handle == null) return;
             editing = true;
             refreshWindows();
+            resetMenuFade();
             Toast.makeText(this, "拖动播放按钮或沿边拖动入口，点 ✓ 锁定", Toast.LENGTH_SHORT).show();
         });
         panel.addView(actions, -1, -2);
         picker = panel;
         pickerParams = params(1, 1);
+        pickerParams.flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+                | WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH;
         refreshWindows();
         if (picker != panel) return;
         try {
             windows.addView(panel, pickerParams);
+            resetMenuFade();
         } catch (RuntimeException error) {
             failOverlay(error);
         }
@@ -325,7 +357,7 @@ public final class OverlayService extends Service implements DisplayManager.Disp
             refreshWindows();
         }
 
-        @Override public void play(VoiceLibrary.Clip clip) { playClip(0, clip); }
+        @Override public void play(VoiceLibrary.Clip clip) { playClip(0, clip, target.volume()); }
 
         private void refreshTabs() {
             if (buttons.size() < 2) return;
@@ -344,9 +376,12 @@ public final class OverlayService extends Service implements DisplayManager.Disp
         picker = null;
         pickerParams = null;
         refreshWindows();
+        resetMenuFade();
     }
 
     private void hideWindows() {
+        uiHandler.removeCallbacks(fadeMenu);
+        if (handle != null) handle.animate().cancel();
         remove(picker);
         remove(handle);
         for (QuickButton button : quickButtons) remove(button.view);
@@ -354,8 +389,27 @@ public final class OverlayService extends Service implements DisplayManager.Disp
         picker = null;
         pickerParams = null;
         handle = null;
+        handleDownTime = -1;
+        outsideDownTime = -1;
         dockDraft = null;
         editing = false;
+    }
+
+    private void resetMenuFade() {
+        uiHandler.removeCallbacks(fadeMenu);
+        if (handle == null) return;
+        handle.animate().cancel();
+        handle.setAlpha(1);
+        if (!editing && picker == null) uiHandler.postDelayed(fadeMenu, MENU_IDLE_MS);
+    }
+
+    private void fadeIdleMenu() {
+        if (editing || handle == null || picker != null) return;
+        handle.animate().alpha(MENU_IDLE_OPACITY).setDuration(180).start();
+    }
+
+    private boolean handleTouchClosedPicker() {
+        return handleDownTime != -1 && handleDownTime == outsideDownTime;
     }
 
     private void remove(View view) {
@@ -367,12 +421,12 @@ public final class OverlayService extends Service implements DisplayManager.Disp
         }
     }
 
-    private void playClip(int id, VoiceLibrary.Clip clip) {
+    private void playClip(int id, VoiceLibrary.Clip clip, int volume) {
         playing = true;
         playingId = id;
         updateForeground();
         refreshWindows();
-        player.play(clip, settings.speaker(), () -> {
+        player.play(clip, settings.speaker(), volume, () -> {
             playing = false;
             playingId = 0;
             updateForeground();
@@ -391,11 +445,12 @@ public final class OverlayService extends Service implements DisplayManager.Disp
 
     private void refreshWindows() {
         if (handle == null) return;
+        boolean landscape = landscape();
         for (QuickButton button : quickButtons) {
             Ui.updateFloatButton(button.view, button.settingsButton, library,
                     playing && button.settingsButton.id == playingId, editing);
             if (editing) button.view.setAlpha(1);
-            boolean visible = button.settingsButton.visibleIn(landscape());
+            boolean visible = button.settingsButton.visibleIn(landscape);
             int visibility = visible ? View.VISIBLE : View.INVISIBLE;
             if (button.view.getVisibility() != visibility) {
                 button.view.setVisibility(visibility);
@@ -479,7 +534,8 @@ public final class OverlayService extends Service implements DisplayManager.Disp
     }
 
     private boolean landscape() {
-        return overlayContext.getResources().getConfiguration().orientation == Configuration.ORIENTATION_LANDSCAPE;
+        Rect display = dockBounds();
+        return display.width() > display.height();
     }
 
     private void positionWindows() {
@@ -529,7 +585,7 @@ public final class OverlayService extends Service implements DisplayManager.Disp
     @Override public void onDisplayAdded(int id) {}
     @Override public void onDisplayRemoved(int id) {}
     @Override public void onDisplayChanged(int id) {
-        if (id == Display.DEFAULT_DISPLAY) positionWindows();
+        if (id == Display.DEFAULT_DISPLAY) refreshWindows();
     }
 
     @Override public void onConfigurationChanged(Configuration config) {
@@ -538,6 +594,9 @@ public final class OverlayService extends Service implements DisplayManager.Disp
         for (QuickButton button : quickButtons) button.draft = null;
         editing = false;
         if (picker != null) closePicker();
-        else refreshWindows();
+        else {
+            refreshWindows();
+            resetMenuFade();
+        }
     }
 }

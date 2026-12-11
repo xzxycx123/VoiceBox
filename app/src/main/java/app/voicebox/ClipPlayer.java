@@ -16,13 +16,16 @@ import java.io.IOException;
 final class ClipPlayer {
     private final Context context;
     private MediaPlayer player;
+    private float volume;
+    private boolean prepared;
 
     ClipPlayer(Context context) {
         this.context = context;
     }
 
-    void play(VoiceLibrary.Clip clip, boolean preferSpeaker, Runnable finished) {
+    void play(VoiceLibrary.Clip clip, boolean preferSpeaker, int volumePercent, Runnable finished) {
         stop();
+        setVolume(volumePercent);
         if (clip == null) {
             Toast.makeText(context, "没有可播放的语音", Toast.LENGTH_SHORT).show();
             finished.run();
@@ -41,7 +44,9 @@ final class ClipPlayer {
                 if (player != ready) return;
                 try {
                     if (preferSpeaker) preferSpeaker(ready);
+                    ready.setVolume(volume, volume);
                     ready.start();
+                    prepared = true;
                 } catch (RuntimeException error) {
                     Log.w("VoiceBox", "Unable to start " + clip.path(), error);
                     fail(ready, finished);
@@ -62,6 +67,11 @@ final class ClipPlayer {
             Log.w("VoiceBox", "Unable to open " + clip.path(), error);
             fail(next, finished);
         }
+    }
+
+    void setVolume(int percent) {
+        volume = percent / 100f;
+        if (prepared && player != null) player.setVolume(volume, volume);
     }
 
     private void setSource(MediaPlayer media, VoiceLibrary.Clip clip) throws IOException {
@@ -97,6 +107,7 @@ final class ClipPlayer {
     void stop() {
         MediaPlayer current = player;
         player = null;
+        prepared = false;
         if (current != null) current.release();
     }
 }

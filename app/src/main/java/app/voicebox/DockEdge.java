@@ -4,9 +4,11 @@ import android.content.Context;
 import android.graphics.Color;
 import android.graphics.Rect;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.widget.TextView;
 
 import java.util.List;
+import java.util.function.Consumer;
 
 enum DockEdge {
     LEFT("左侧", "›", "‹"),
@@ -26,8 +28,13 @@ enum DockEdge {
 
     boolean horizontal() { return this == TOP || this == BOTTOM; }
 
-    static TextView createHandle(Context context) {
-        TextView handle = new TextView(context);
+    static TextView createHandle(Context context, Consumer<MotionEvent> onTouch) {
+        TextView handle = new TextView(context) {
+            @Override public boolean dispatchTouchEvent(MotionEvent event) {
+                if (onTouch != null) onTouch.accept(event);
+                return super.dispatchTouchEvent(event);
+            }
+        };
         handle.setGravity(Gravity.CENTER);
         handle.setIncludeFontPadding(false);
         handle.setFocusable(true);

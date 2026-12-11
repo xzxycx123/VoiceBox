@@ -11,6 +11,7 @@ final class VoiceSettings {
     static final String DEFAULT_LABEL = "播放";
     static final int MIN_BUTTON_SIZE = 24;
     static final int MAX_BUTTON_SIZE = 104;
+    static final int MAX_BUTTON_TRANSPARENCY = 90;
     static final int DEFAULT_BUTTON_COLOR = 0xff087a66;
     final SharedPreferences values;
 
@@ -20,6 +21,11 @@ final class VoiceSettings {
 
     boolean portraitEditor() { return values.getBoolean("portrait", false); }
     boolean speaker() { return values.getBoolean("speaker", false); }
+    boolean overlayEnabled() { return values.getBoolean("overlayEnabled", false); }
+
+    void saveOverlayEnabled(boolean enabled) {
+        values.edit().putBoolean("overlayEnabled", enabled).apply();
+    }
 
     List<Button> buttons() {
         List<Button> result = new ArrayList<>();
@@ -51,7 +57,7 @@ final class VoiceSettings {
         }
         SharedPreferences.Editor edit = values.edit().putString("buttons", ids.toString());
         if (activeId() == button.id) edit.putInt("activeButton", remaining.get(0).id);
-        for (String field : new String[] {"size", "opacity", "oval", "label", "selected", "color", "hidePortrait",
+        for (String field : new String[] {"size", "opacity", "oval", "label", "selected", "color", "hidePortrait", "volume",
                 "landscape_x", "landscape_y", "portrait_x", "portrait_y"}) {
             edit.remove(button.key(field));
         }
@@ -92,6 +98,7 @@ final class VoiceSettings {
 
         int size() { return values.getInt(key("size"), 60); }
         int opacity() { return values.getInt(key("opacity"), 88); }
+        int volume() { return values.getInt(key("volume"), 100); }
         boolean oval() { return values.getBoolean(key("oval"), true); }
         boolean hidePortrait() { return values.getBoolean(key("hidePortrait"), false); }
         boolean visibleIn(boolean landscape) { return landscape || !hidePortrait(); }
@@ -108,6 +115,7 @@ final class VoiceSettings {
 
         void saveSize(int size) { values.edit().putInt(key("size"), size).apply(); }
         void saveOpacity(int opacity) { values.edit().putInt(key("opacity"), opacity).apply(); }
+        void saveVolume(int volume) { values.edit().putInt(key("volume"), volume).apply(); }
         void saveOval(boolean oval) { values.edit().putBoolean(key("oval"), oval).apply(); }
         void saveColor(int color) { values.edit().putInt(key("color"), color).apply(); }
         void saveHidePortrait(boolean hide) { values.edit().putBoolean(key("hidePortrait"), hide).apply(); }
